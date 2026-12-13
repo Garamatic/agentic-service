@@ -11,6 +11,11 @@ requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
     "fastmcp>=0.4.0",
+    # Pinned below v2: the MCP SDK removed `Server.completion()` in 2.x, which
+    # server.py uses for prompt-argument autocompletion. 1.30.x carries the
+    # security fixes (PYSEC-2026-3481/3482/3483, CVE-2026-59951 et al.) without
+    # the API break. Revisit when the completion handler is ported.
+    "mcp>=1.30,<2",
     "httpx>=0.27.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
