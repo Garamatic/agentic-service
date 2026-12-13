@@ -64,7 +64,25 @@ class NotFoundError(ServiceError):
 
 
 class UpstreamError(ServiceError):
-    """Upstream 5xx or network failure (already retried by client)."""
+    """Upstream 5xx or network failure (already retried by client).
+
+    Carries enough detail for the API layer to answer with the right gateway
+    status instead of a blanket 500: `upstream_status` when the dependency
+    answered with an error status (→ 502), `network` when it did not answer at
+    all (→ 503). Neither set means an unexpected internal failure (→ 500).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        request_id: str | None = None,
+        *,
+        upstream_status: int | None = None,
+        network: bool = False,
+    ) -> None:
+        super().__init__(message, request_id)
+        self.upstream_status = upstream_status
+        self.network = network
 
 
 class ValidationError(ServiceError):
@@ -292,7 +310,13 @@ def _map_client_error(e: Exception, rid: str) -> ServiceError:
     if isinstance(e, httpx.HTTPStatusError):
         if e.response.status_code == 404:
             return NotFoundError(str(e), rid)
-        return UpstreamError(str(e), rid)
+        return UpstreamError(str(e), rid, upstream_status=e.response.status_code)
+
+    if isinstance(e, httpx.TransportError):
+        # Connection refused, DNS failure, read timeout: the dependency never
+        # produced an answer, so this is "try later", not "gateway misbehaved".
+        return UpstreamError(str(e), rid, network=True)
+
     return UpstreamError(str(e), rid)
 
 

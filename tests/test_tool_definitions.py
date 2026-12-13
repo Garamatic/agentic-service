@@ -106,6 +106,7 @@ def test_approval_threshold_is_non_negative_or_none() -> None:
 
 def test_expected_tool_count() -> None:
     tools = _all_tool_definitions()
-    # 4 ticket + 2 invoice + 1 email + 1 customer + 2 system = 10
-    # (8 MCP tools + 2 extra LangGraph tools: request_human_approval, approve_request)
-    assert len(tools) == 10, f"Expected 10 tools, got {len(tools)}: {[t.name for t in tools]}"
+    # 4 ticket + 5 invoice + 2 email + 1 customer + 1 system = 13
+    # (approve_request is intentionally excluded from the agent/MCP tool surface)
+    assert len(tools) == 13, f"Expected 13 tools, got {len(tools)}: {[t.name for t in tools]}"
+    assert "approve_request" not in {t.name for t in tools}

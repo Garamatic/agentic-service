@@ -112,6 +112,61 @@ class GaramaticService:
             priority=priority,
         )
 
+    async def _enforce_approval(
+        self,
+        *,
+        action: str,
+        amount: float | None = None,
+        mandatory: bool = False,
+        approval_id: str | None = None,
+        approval_store: ApprovalStore | None = None,
+    ) -> None:
+        """Enforce and atomically consume an action- and amount-bound approval grant."""
+        threshold = get_settings().approval_threshold
+        needs_approval = mandatory or (amount is not None and amount > threshold)
+        if not needs_approval:
+            return
+
+        store = approval_store if approval_store is not None else self._approval_store
+        check_amount = None if mandatory else amount
+        request_amount = 0.0 if mandatory or amount is None else amount
+
+        if approval_id is None:
+            from ..approval import generate_approval_id
+
+            if store is not None:
+                new_approval_id = await store.create_request(action, request_amount)
+            else:
+                new_approval_id = generate_approval_id()
+            if mandatory:
+                msg = (
+                    f"Action '{action}' requires human approval. "
+                    f"Approve out-of-band and retry with approval_id='{new_approval_id}'."
+                )
+            else:
+                msg = (
+                    f"Amount €{request_amount:.2f} exceeds approval threshold "
+                    f"of €{threshold:.2f}. Approve out-of-band and retry "
+                    f"with approval_id='{new_approval_id}'."
+                )
+            raise ApprovalRequiredError(
+                msg,
+                approval_id=new_approval_id,
+                amount=check_amount,
+            )
+
+        if store is None or not await store.consume(
+            approval_id,
+            action=action,
+            amount=check_amount,
+        ):
+            raise ApprovalRequiredError(
+                f"Approval ID '{approval_id}' is not valid for '{action}', "
+                "does not cover the requested amount, has already been used, or has expired. "
+                "Request a new approval and try again.",
+                amount=check_amount,
+            )
+
     async def resolve_ticket(
         self,
         *,
@@ -128,32 +183,14 @@ class GaramaticService:
         if billable_amount is not None and billable_amount < 0:
             raise ValidationError("Billable amount cannot be negative")
 
-        # Approval check: high-value invoices need explicit approval
+        # Approval check: high-value invoices need explicit, bound, single-use approval
         if billable_amount is not None and billable_amount > 0:
-            threshold = get_settings().approval_threshold
-            if billable_amount > threshold:
-                if approval_id is None:
-                    from ..approval import generate_approval_id
-
-                    if approval_store is not None:
-                        new_approval_id = await approval_store.create_request(
-                            f"resolve_ticket:{ticket_id}", billable_amount
-                        )
-                    else:
-                        new_approval_id = generate_approval_id()
-                    raise ApprovalRequiredError(
-                        f"Amount €{billable_amount:.2f} exceeds approval threshold "
-                        f"of €{threshold:.2f}. Create an approval request and retry "
-                        f"with approval_id='{new_approval_id}'.",
-                        approval_id=new_approval_id,
-                        amount=billable_amount,
-                    )
-                if approval_store is None or not await approval_store.is_approved(approval_id):
-                    raise ApprovalRequiredError(
-                        f"Approval ID '{approval_id}' is not valid or has expired. "
-                        "Request a new approval and try again.",
-                        amount=billable_amount,
-                    )
+            await self._enforce_approval(
+                action=f"resolve_ticket:{ticket_id}",
+                amount=billable_amount,
+                approval_id=approval_id,
+                approval_store=approval_store,
+            )
 
         ticket_data = await self._ticket.resolve_ticket(
             ticket_id=ticket_id,
@@ -184,13 +221,41 @@ class GaramaticService:
     async def get_invoice_status(self, ticket_id: str) -> InvoiceStatus:
         return await self._invoice.get_invoice_status(ticket_id)
 
-    async def post_invoice(self, invoice_id: str) -> dict[str, Any]:
+    async def post_invoice(
+        self,
+        invoice_id: str,
+        *,
+        approval_id: str | None = None,
+        approval_store: ApprovalStore | None = None,
+        require_approval: bool = False,
+    ) -> dict[str, Any]:
+        if require_approval or approval_id is not None:
+            await self._enforce_approval(
+                action=f"post_invoice:{invoice_id}",
+                mandatory=True,
+                approval_id=approval_id,
+                approval_store=approval_store,
+            )
         return await self._invoice.post_invoice(invoice_id)
 
     async def get_invoice_pdf(self, invoice_id: str) -> bytes | None:
         return await self._invoice.get_invoice_pdf(invoice_id)
 
-    async def register_payment(self, invoice_id: str, amount: float) -> dict[str, Any]:
+    async def register_payment(
+        self,
+        invoice_id: str,
+        amount: float,
+        *,
+        approval_id: str | None = None,
+        approval_store: ApprovalStore | None = None,
+    ) -> dict[str, Any]:
+        if amount > 0:
+            await self._enforce_approval(
+                action=f"register_payment:{invoice_id}",
+                amount=amount,
+                approval_id=approval_id,
+                approval_store=approval_store,
+            )
         return await self._invoice.register_payment(invoice_id, amount)
 
     async def queue_invoice(
@@ -199,7 +264,16 @@ class GaramaticService:
         ticket_id: str,
         amount: float,
         description: str | None = None,
+        approval_id: str | None = None,
+        approval_store: ApprovalStore | None = None,
     ) -> InvoiceQueueResult:
+        if amount > 0:
+            await self._enforce_approval(
+                action=f"create_invoice:{ticket_id}",
+                amount=amount,
+                approval_id=approval_id,
+                approval_store=approval_store,
+            )
         # Need ticket data to resolve customer info
         ticket_data = await self._ticket._ticket.get_ticket(ticket_id)
         return await self._invoice.queue_invoice(
@@ -221,7 +295,17 @@ class GaramaticService:
         body: str,
         from_name: str = "Garamatic Support",
         from_email: str = "support@garamatic.com",
+        approval_id: str | None = None,
+        approval_store: ApprovalStore | None = None,
+        require_approval: bool = False,
     ) -> EmailQueueResult:
+        if require_approval or approval_id is not None:
+            await self._enforce_approval(
+                action=f"send_email:{to_email}",
+                mandatory=True,
+                approval_id=approval_id,
+                approval_store=approval_store,
+            )
         return await self._email.send_email(
             to_email=to_email,
             subject=subject,

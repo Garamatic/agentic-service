@@ -3,23 +3,25 @@
 import functools
 import json
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any, cast
 
+import httpx
 import pybreaker
 import structlog
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
-from opentelemetry.sdk.resources import Resource, SERVICE_NAME
+from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 
 from .agent import GaramaticAgent
@@ -59,6 +61,36 @@ def create_error_response(
     return response
 
 
+def _gateway_status_for(upstream_status: int) -> int:
+    """Translate an upstream HTTP error status into the status we return.
+
+    A malformed request to us produces a 4xx upstream, and the client should see
+    that same shape — answering 502 would disguise "your ticket id is invalid"
+    as "the gateway broke". Upstream 401/403 is different: it means *our*
+    credential is wrong, which is a gateway fault the client cannot fix.
+    """
+    if upstream_status in (400, 404, 409, 422):
+        return upstream_status
+    if upstream_status == 429:
+        return 503
+    return 502
+
+
+def _gateway_message_for(upstream_status: int) -> str:
+    """Client-facing message that matches _gateway_status_for."""
+    if upstream_status == 400:
+        return "Invalid request for the upstream service"
+    if upstream_status == 404:
+        return "Not found"
+    if upstream_status == 409:
+        return "Conflict reported by the upstream service"
+    if upstream_status == 422:
+        return "Unprocessable request for the upstream service"
+    if upstream_status == 429:
+        return "Upstream service is rate limiting; try again later"
+    return "Upstream service returned an error"
+
+
 def api_error_handler(
     operation: str | None = None,
     not_found_message: str = "Not found",
@@ -67,7 +99,8 @@ def api_error_handler(
     """Decorator that wraps API endpoints with error handling.
 
     Maps service-level exceptions to HTTPExceptions:
-    NotFoundError → 404, ValidationError → 400, UpstreamError → 500.
+    NotFoundError → 404, ValidationError → 400, UpstreamError → 502/503/500
+    (upstream error status / unreachable / unexpected).
     Passes through HTTPException, ServiceUnavailableError, CircuitBreakerError.
     """
 
@@ -103,8 +136,36 @@ def api_error_handler(
                 ) from None
             except UpstreamError as e:
                 logger.error(f"api.{op_name}_failed", error=str(e), request_id=rid)
+                if e.network:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=create_error_response(rid, "Upstream service unavailable"),
+                    ) from None
+                if e.upstream_status:
+                    raise HTTPException(
+                        status_code=_gateway_status_for(e.upstream_status),
+                        detail=create_error_response(
+                            rid, _gateway_message_for(e.upstream_status)
+                        ),
+                    ) from None
                 raise HTTPException(
                     status_code=500, detail=create_error_response(rid, "Failed to process request")
+                ) from None
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    f"api.{op_name}_upstream_status",
+                    upstream_status=e.response.status_code,
+                    request_id=rid,
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=create_error_response(rid, "Upstream service returned an error"),
+                ) from None
+            except httpx.TransportError as e:
+                logger.error(f"api.{op_name}_unreachable", error=str(e), request_id=rid)
+                raise HTTPException(
+                    status_code=503,
+                    detail=create_error_response(rid, "Upstream service unavailable"),
                 ) from None
             except pybreaker.CircuitBreakerError:
                 raise
@@ -182,6 +243,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[dict[str, Any]]:
     logger.info("api.stopped")
 
 
+# The docs routes always exist but are *protected* by the auth middleware (DAST
+# D-06). Removing them would also hide the schema, which the DAST harness needs to
+# enumerate operations — a scan that cannot see the API proves nothing.
 app = FastAPI(
     title="Garamatic Agentic API",
     description="REST API for ticket, invoice, and email operations",
@@ -209,24 +273,40 @@ def metrics() -> Response:
 
 # Allow cross-origin requests based on configuration
 settings = get_settings()
+_cors_origins = settings.cors_origin_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials="*" not in _cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-@app.middleware("http")
-async def add_request_id_middleware(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
-) -> Response:
-    """Ensure every response has an X-Request-ID header."""
-    rid = request.headers.get("X-Request-ID", generate_request_id())
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = rid
-    return response
+# A caller-supplied correlation id was echoed straight back into the response and
+# into every log line. `<script>alert(1)</script>` came back verbatim (DAST D-14),
+# which is log injection and, for anything that renders logs, stored XSS. Accept a
+# strict shape; replace anything else with a generated id.
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+# Baseline response headers. The API returns JSON, so a restrictive CSP is free
+# here; it matters because some clients proxy these responses into a browser.
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _safe_request_id(candidate: str | None) -> str:
+    """Return the caller's id only if it is opaque, otherwise mint a new one."""
+    if candidate and _REQUEST_ID_RE.match(candidate):
+        return candidate
+    return generate_request_id()
+
+
 
 
 # ------------------------------------------------------------------
@@ -238,21 +318,58 @@ async def add_request_id_middleware(
 async def auth_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
-    """Check API key on protected endpoints."""
-    # Public paths — no auth needed
-    public_paths = {"/docs", "/openapi.json", "/redoc", "/health", "/metrics"}
-    if request.url.path in public_paths or request.url.path.startswith("/openapi.json") or request.url.path.startswith("/agent/"):
+    """Check API key on protected endpoints (fails closed when unconfigured)."""
+    import hmac
+
+    # Public paths — no auth needed.
+    # Docs and schema are *protected*, not public (DAST D-06): an anonymous caller
+    # should not get a complete map of the API. API_DOCS_ENABLED=1 relaxes this for
+    # local exploration. /health and /metrics stay open because the probe and scrape
+    # paths are network-restricted; that residual is recorded as DAST-01.
+    public_paths = {"/health"}
+    if get_settings().api_docs_enabled:
+        public_paths |= {"/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
+    if request.url.path in public_paths:
+        return await call_next(request)
+
+    # /metrics requires the scrape token (T-52). The previous gate allowed
+    # RFC1918 peers, which is meaningless behind Docker NAT: a request that
+    # arrives through a published port always comes from the bridge gateway, so
+    # the check was true for every caller on the host. A token is checkable.
+    if request.url.path == "/metrics":
+        expected_metrics = get_settings().metrics_token.get_secret_value()
+        rid = generate_request_id()
+        if not expected_metrics:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "Metrics scraping is not configured",
+                    "request_id": rid,
+                },
+                headers={"X-Request-ID": rid},
+            )
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(supplied, expected_metrics):
+            return JSONResponse(
+                status_code=401,
+                content={"error": "Invalid or missing metrics token", "request_id": rid},
+                headers={"X-Request-ID": rid},
+            )
         return await call_next(request)
 
     settings = get_settings()
     expected = settings.api_key.get_secret_value()
     if not expected:
-        # No API key configured — allow all requests
-        return await call_next(request)
+        rid = generate_request_id()
+        return JSONResponse(
+            status_code=503,
+            content={"error": "API authentication is not configured", "request_id": rid},
+            headers={"X-Request-ID": rid},
+        )
 
     auth_header = request.headers.get("Authorization", "")
     token = auth_header.removeprefix("Bearer ").strip()
-    if token != expected:
+    if not token or not hmac.compare_digest(token, expected):
         rid = generate_request_id()
         return JSONResponse(
             status_code=401,
@@ -261,6 +378,24 @@ async def auth_middleware(
         )
 
     return await call_next(request)
+
+
+# Registered *after* auth_middleware on purpose: Starlette applies the
+# last-registered middleware outermost, and auth short-circuits with a
+# JSONResponse. Declared earlier, this never ran for a 401 and the rejected
+# responses went out without any of the headers below (caught by
+# tests/test_http_hardening.py::test_security_headers_also_on_error_responses).
+@app.middleware("http")
+async def add_request_id_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Ensure every response has a validated X-Request-ID and baseline headers."""
+    rid = _safe_request_id(request.headers.get("X-Request-ID"))
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = rid
+    for name, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    return response
 
 
 @app.exception_handler(pybreaker.CircuitBreakerError)
@@ -556,11 +691,26 @@ class ApprovalRequest(BaseModel):
     approval_id: str = Field(..., min_length=1, max_length=64)
 
 
+def _resolve_requested_model(requested_model: str, rid: str) -> str:
+    """Validate optional caller-supplied model override against the allowlist."""
+    model = requested_model.strip()
+    if not model:
+        return ""
+    allowed = get_settings().allowed_llm_model_list
+    if model not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=create_error_response(rid, "Model override is not allowed"),
+        )
+    return model
+
+
 @app.post("/agent/chat")
 async def api_agent_chat(request: ChatRequest) -> dict[str, Any]:
     """Chat with the Garamatic AI agent."""
     rid = generate_request_id()
     config = get_settings()
+    selected_model = _resolve_requested_model(request.model, rid)
 
     from .llm_adapter import validate_llm_config
 
@@ -577,17 +727,16 @@ async def api_agent_chat(request: ChatRequest) -> dict[str, Any]:
 
     agent_cache = getattr(app.state, "agent_cache", {})
     agent = agent_cache.get(request.thread_id)
-    if agent is None or (request.model and agent._model != request.model):
+    if agent is None or (selected_model and agent._model != selected_model):
         # Evict old agent if model changed
         if request.thread_id in agent_cache:
             old_agent = agent_cache.pop(request.thread_id)
-            try:
+            with suppress(Exception):
                 await old_agent.close()
-            except Exception:
-                pass
-        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=request.model)
+        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=selected_model)
         agent_cache[request.thread_id] = agent
-        while len(agent_cache) > MAX_AGENT_CACHE:
+        max_cache = config.max_agent_cache
+        while len(agent_cache) > max_cache:
             oldest_thread_id = next(iter(agent_cache))
             oldest_agent = agent_cache.pop(oldest_thread_id)
             try:
@@ -634,15 +783,20 @@ async def api_agent_chat_stream(request: ChatRequest) -> StreamingResponse:
     """Chat with the Garamatic AI agent — streaming with tool visibility."""
     rid = generate_request_id()
     config = get_settings()
+    selected_model = _resolve_requested_model(request.model, rid)
+    is_debug = config.log_level.upper() == "DEBUG"
 
     from .llm_adapter import validate_llm_config
 
     try:
         validate_llm_config(config)
     except ValueError as exc:
-        error_msg = str(exc)
+        logger.warning("api.agent_chat_stream_unavailable", error=str(exc), request_id=rid)
+        error_msg = str(exc) if is_debug else "Agent unavailable"
+
         async def _error_stream() -> AsyncIterator[str]:
-            yield f"event: error\ndata: {json.dumps({'error': error_msg})}\n\n"
+            yield f"event: error\ndata: {json.dumps({'error': error_msg, 'request_id': rid})}\n\n"
+
         return StreamingResponse(_error_stream(), media_type="text/event-stream")
 
     service = _get_service()
@@ -650,17 +804,16 @@ async def api_agent_chat_stream(request: ChatRequest) -> StreamingResponse:
 
     agent_cache = getattr(app.state, "agent_cache", {})
     agent = agent_cache.get(request.thread_id)
-    if agent is None or (request.model and agent._model != request.model):
+    if agent is None or (selected_model and agent._model != selected_model):
         # Evict old agent if model changed
         if request.thread_id in agent_cache:
             old_agent = agent_cache.pop(request.thread_id)
-            try:
+            with suppress(Exception):
                 await old_agent.close()
-            except Exception:
-                pass
-        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=request.model)
+        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=selected_model)
         agent_cache[request.thread_id] = agent
-        while len(agent_cache) > MAX_AGENT_CACHE:
+        max_cache = config.max_agent_cache
+        while len(agent_cache) > max_cache:
             oldest_thread_id = next(iter(agent_cache))
             oldest_agent = agent_cache.pop(oldest_thread_id)
             try:
@@ -676,7 +829,8 @@ async def api_agent_chat_stream(request: ChatRequest) -> StreamingResponse:
                 yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
         except Exception as e:
             logger.error("api.agent_chat_stream_failed", error=str(e), request_id=rid)
-            yield f"event: error\ndata: {json.dumps({'error': str(e), 'request_id': rid})}\n\n"
+            public_err = str(e) if is_debug else "Agent failed"
+            yield f"event: error\ndata: {json.dumps({'error': public_err, 'request_id': rid})}\n\n"
             return
 
         # Track thread metadata
@@ -751,7 +905,7 @@ async def api_delete_thread(thread_id: str) -> dict[str, Any]:
 
 @app.post("/approvals/{approval_id}/approve")
 @api_error_handler("approve")
-async def api_approve(approval_id: str) -> dict[str, Any]:
+async def api_approve(approval_id: str, request: Request) -> dict[str, Any]:
     """Approve a pending approval request."""
     service = _get_service()
     store = service.approval_store
@@ -760,7 +914,8 @@ async def api_approve(approval_id: str) -> dict[str, Any]:
             status_code=503,
             detail=create_error_response(generate_request_id(), "Approval store not available"),
         )
-    success = await store.approve(approval_id)
+    approver_id = request.headers.get("X-Approver-Id", "").strip() or "api-operator"
+    success = await store.approve(approval_id, approver_id=approver_id)
     if not success:
         raise HTTPException(
             status_code=404,
@@ -768,7 +923,7 @@ async def api_approve(approval_id: str) -> dict[str, Any]:
                 generate_request_id(), "Approval request not found or already processed"
             ),
         )
-    return {"approval_id": approval_id, "status": "approved"}
+    return {"approval_id": approval_id, "status": "approved", "approver_id": approver_id}
 
 
 @app.post("/approvals/{approval_id}/reject")
@@ -798,7 +953,9 @@ def main() -> None:
     import uvicorn
 
     config = get_settings()
-    uvicorn.run(app, host=config.api_host, port=config.api_port)
+    # server_header=False drops the "Server: uvicorn" banner (DAST D-09): the
+    # implementation name is a free hint for anyone choosing an exploit.
+    uvicorn.run(app, host=config.api_host, port=config.api_port, server_header=False)
 
 
 if __name__ == "__main__":

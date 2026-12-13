@@ -7,6 +7,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from ..approval import ApprovalRequiredError
 from ..service import GaramaticService, ValidationError
 from .registry import get_registry
 from .types import ToolDefinition
@@ -24,6 +25,9 @@ class SendEmailSchema(BaseModel):
     body: str = Field(..., description="Email body (HTML supported)")
     from_name: str = Field(
         default="Garamatic Support", description="Sender display name"
+    )
+    approval_id: str | None = Field(
+        default=None, description="Human approval ID required before sending external email"
     )
 
 
@@ -48,7 +52,17 @@ async def _send_email(service: GaramaticService, **kwargs: Any) -> dict[str, Any
             subject=kwargs["subject"],
             body=kwargs["body"],
             from_name=kwargs.get("from_name", "Garamatic Support"),
+            approval_id=kwargs.get("approval_id"),
+            approval_store=service.approval_store,
+            require_approval=True,
         )
+    except ApprovalRequiredError as e:
+        return {
+            "status": "approval_required",
+            "error": str(e),
+            "approval_id": e.approval_id,
+            "to_email": kwargs["to_email"],
+        }
     except (ValidationError, ValueError) as e:
         return {
             "status": "validation_error",
@@ -115,6 +129,7 @@ def register_tools() -> None:
             handler=_send_email,
             description="Send an email to a customer via the mailing service.",
             group="email",
+            approval_threshold=0.0,
             annotations=ToolAnnotations(
                 title="Send email",
                 readOnlyHint=False,

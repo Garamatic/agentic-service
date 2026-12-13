@@ -109,7 +109,7 @@ def _get_service(ctx: Context) -> GaramaticService:
 # ------------------------------------------------------------------
 
 adapter = McpAdapter(get_registry(), mcp)
-adapter.register_all(_get_service)
+adapter.register_all(_get_service, read_only=not get_settings().mcp_allow_writes)
 
 
 # ------------------------------------------------------------------
@@ -120,6 +120,8 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
     """Require Bearer API key on all requests except /health and /favicon.ico."""
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        import hmac
+
         path = request.url.path
         if path in ("/health", "/favicon.ico", "/", "/metrics") or request.method == "OPTIONS":
             return await call_next(request)
@@ -127,11 +129,14 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         settings = get_settings()
         expected = settings.api_key.get_secret_value()
         if not expected:
-            return await call_next(request)
+            return JSONResponse(
+                status_code=503,
+                content={"error": "API authentication is not configured"},
+            )
 
         auth_header = request.headers.get("Authorization", "")
         token = auth_header.removeprefix("Bearer ").strip()
-        if token != expected:
+        if not token or not hmac.compare_digest(token, expected):
             return JSONResponse(
                 status_code=401,
                 content={"error": "Invalid or missing API key"},
@@ -531,11 +536,12 @@ def main() -> None:
         mcp.run(transport="stdio")
         return
 
+    origins = config.cors_origin_list
     middleware = [
         Middleware(
             CORSMiddleware,
-            allow_origins=config.cors_origin_list,
-            allow_credentials=True,
+            allow_origins=origins,
+            allow_credentials="*" not in origins,
             allow_methods=["*"],
             allow_headers=["*"],
         ),

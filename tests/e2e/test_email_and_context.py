@@ -27,14 +27,20 @@ class TestEmailWorkflow:
         assert fake_mq.published[0][0] == "email.send"
 
     async def test_send_email_mcp(self, mcp_client, fake_mq):
-        """E2E: Send an email via MCP tool."""
-        result = await send_email(
-            to_email="mcp-customer@example.com",
-            subject="MCP Email",
-            body="<p>Sent via MCP</p>",
-            from_name="MCP Support",
-            service=mcp_client.request_context.lifespan_context["service"],
-        )
+        """E2E: MCP send_email requires out-of-band human approval (AI-02)."""
+        service = mcp_client.request_context.lifespan_context["service"]
+        args = {
+            "to_email": "mcp-customer@example.com",
+            "subject": "MCP Email",
+            "body": "<p>Sent via MCP</p>",
+            "from_name": "MCP Support",
+        }
+        pending = await send_email(service=service, **args)
+        assert pending["status"] == "approval_required"
+        assert fake_mq.published == []
+
+        assert await service.approval_store.approve(pending["approval_id"], approver_id="ops")
+        result = await send_email(service=service, approval_id=pending["approval_id"], **args)
         assert result["status"] == "success"
         assert result["to_email"] == "mcp-customer@example.com"
         assert len(fake_mq.published) == 1

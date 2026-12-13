@@ -27,12 +27,6 @@ class RequestHumanApprovalSchema(BaseModel):
     )
 
 
-class ApproveRequestSchema(BaseModel):
-    """Schema for approve_request tool."""
-
-    approval_id: str = Field(..., description="Approval ID to approve")
-
-
 # ------------------------------------------------------------------
 # Handlers
 # ------------------------------------------------------------------
@@ -61,8 +55,9 @@ async def _request_human_approval(service: GaramaticService, **kwargs: Any) -> d
                 "message": (
                     f"Approval required for '{action}' (€{estimated_amount:.2f}).\n"
                     f"Approval ID: {approval_id}\n"
-                    f"To approve, run: approve_request(approval_id='{approval_id}')\n"
-                    f"Then retry resolve_ticket with approval_id='{approval_id}'."
+                    f"A human operator must approve this out-of-band via "
+                    f"POST /approvals/{approval_id}/approve.\n"
+                    f"Once approved, retry the action with approval_id='{approval_id}'."
                 ),
             }
 
@@ -71,27 +66,6 @@ async def _request_human_approval(service: GaramaticService, **kwargs: Any) -> d
         "action": action,
         "estimated_amount": estimated_amount,
         "message": f"Action '{action}' approved automatically (below threshold).",
-    }
-
-
-async def _approve_request(service: GaramaticService, **kwargs: Any) -> dict[str, Any]:
-    approval_id = kwargs["approval_id"]
-    approval_store = service.approval_store
-    if approval_store is None:
-        return {"status": "error", "error": "Approval store is not available"}
-    try:
-        success = await approval_store.approve(approval_id)
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
-    if not success:
-        return {
-            "status": "error",
-            "error": f"Approval request '{approval_id}' not found or already processed.",
-        }
-    return {
-        "status": "success",
-        "approval_id": approval_id,
-        "message": f"Approval request '{approval_id}' has been approved.",
     }
 
 
@@ -111,21 +85,6 @@ def register_tools() -> None:
             group="system",
             annotations=ToolAnnotations(
                 title="Request human approval",
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=False,
-            ),
-        )
-    )
-    registry.register(
-        ToolDefinition(
-            name="approve_request",
-            schema=ApproveRequestSchema,
-            handler=_approve_request,
-            description="Approve a pending approval request by ID.",
-            group="system",
-            annotations=ToolAnnotations(
-                title="Approve request",
                 readOnlyHint=False,
                 destructiveHint=True,
                 idempotentHint=False,

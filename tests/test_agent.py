@@ -123,9 +123,9 @@ def fake_service():
 
 
 class TestCreateTools:
-    def test_returns_ten_tools(self, fake_service):
+    def test_returns_expected_tools(self, fake_service):
         tools = create_tools(fake_service)
-        assert len(tools) == 10
+        assert len(tools) == 13
         names = {t.name for t in tools}
         assert names == {
             "get_ticket_status",
@@ -134,11 +134,15 @@ class TestCreateTools:
             "resolve_ticket",
             "create_invoice",
             "get_invoice_status",
+            "post_invoice",
+            "get_invoice_pdf",
+            "register_payment",
             "send_email",
+            "draft_email",
             "get_customer_context",
             "request_human_approval",
-            "approve_request",
         }
+        assert "approve_request" not in names
         assert all(isinstance(t, StructuredTool) for t in tools)
 
     @pytest.mark.asyncio
@@ -223,10 +227,10 @@ class TestCreateTools:
 
 
 class TestAgentToolkit:
-    def test_returns_ten_tools(self, fake_service):
+    def test_returns_expected_tools(self, fake_service):
         toolkit = AgentToolkit(fake_service)
         tools = toolkit.get_tools()
-        assert len(tools) == 10
+        assert len(tools) == 13
         names = {t.name for t in tools}
         assert names == {
             "get_ticket_status",
@@ -235,11 +239,15 @@ class TestAgentToolkit:
             "resolve_ticket",
             "create_invoice",
             "get_invoice_status",
+            "post_invoice",
+            "get_invoice_pdf",
+            "register_payment",
             "send_email",
+            "draft_email",
             "get_customer_context",
             "request_human_approval",
-            "approve_request",
         }
+        assert "approve_request" not in names
 
     @pytest.mark.asyncio
     async def test_toolkit_tools_match_create_tools(self, fake_service):

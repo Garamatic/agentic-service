@@ -19,6 +19,14 @@ RUN uv venv /opt/venv && \
 
 # Stage 2: Runtime — minimal image
 FROM python:3.12-slim
+
+# The slim base shipped 56 HIGH/CRITICAL advisories (util-linux, libsqlite3,
+# pam/login) with fixes available upstream. Upgrade at build time; trivy image
+# scan, 2026-12-13 — see security-review/sca/.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Copy the virtual environment from builder
@@ -27,6 +35,12 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 # Ensure data directory exists for the approvals database
 RUN mkdir -p /app/data
+
+# Run as an unprivileged user: no reason for a network service to hold uid 0.
+RUN groupadd --gid 10001 app \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app \
+ && chown -R app:app /app
+USER app
 
 # Expose port for SSE transport
 EXPOSE 3001

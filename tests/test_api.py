@@ -5,22 +5,30 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from agentic_service.api import app
+from agentic_service.config import get_settings
 from agentic_service.service import GaramaticService
 
 
 @pytest_asyncio.fixture
-async def api_client(mock_ticket_client, mock_odoo_client, mock_mq_publisher):
-    """Create FastAPI test client with injected service.
+async def api_client(monkeypatch, mock_ticket_client, mock_odoo_client, mock_mq_publisher):
+    """Create FastAPI test client with injected service and configured API key.
 
     Bypasses lifespan by directly setting app.state.service with a
     GaramaticService backed by mock clients.
     """
+    monkeypatch.setenv("API_KEY", "test-api-key")
+    get_settings.cache_clear()
     service = GaramaticService(mock_ticket_client, mock_odoo_client, mock_mq_publisher)
     app.state.service = service
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": "Bearer test-api-key"},
+    ) as client:
         yield client
     app.state.service = None
+    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -325,6 +333,69 @@ class TestErrorHandling:
         data = response.json()
         # Error response structure is {"error": "message", "request_id": "..."}
         assert "temporarily unavailable" in data["error"].lower()
+
+    async def test_upstream_error_status_returns_502(self, api_client, mock_ticket_client):
+        """An upstream 5xx must surface as 502, not a generic 500 (DAST-06)."""
+        import httpx
+
+        request = httpx.Request("GET", "http://ticket-masala/api/v1/work-items/T-123")
+        response = httpx.Response(500, request=request)
+        mock_ticket_client.get_ticket.side_effect = httpx.HTTPStatusError(
+            "upstream exploded", request=request, response=response
+        )
+
+        result = await api_client.get("/tickets/T-123")
+
+        assert result.status_code == 502
+        assert "upstream" in result.json()["detail"]["error"].lower()
+
+    async def test_upstream_bad_request_stays_400(self, api_client, mock_ticket_client):
+        """An upstream 400 means *our caller* sent something invalid — not a gateway fault."""
+        import httpx
+
+        request = httpx.Request("GET", "http://ticket-masala/api/v1/work-items/nope")
+        response = httpx.Response(400, request=request)
+        mock_ticket_client.get_ticket.side_effect = httpx.HTTPStatusError(
+            "bad id", request=request, response=response
+        )
+
+        result = await api_client.get("/tickets/nope")
+
+        assert result.status_code == 400
+        assert "invalid" in result.json()["detail"]["error"].lower()
+
+    async def test_upstream_unauthorized_is_a_gateway_fault(self, api_client, mock_ticket_client):
+        """Upstream 401 is *our* credential being wrong: the client cannot fix it, so 502."""
+        import httpx
+
+        request = httpx.Request("GET", "http://ticket-masala/api/v1/work-items/T-123")
+        response = httpx.Response(401, request=request)
+        mock_ticket_client.get_ticket.side_effect = httpx.HTTPStatusError(
+            "our key is stale", request=request, response=response
+        )
+
+        result = await api_client.get("/tickets/T-123")
+
+        assert result.status_code == 502
+
+    async def test_unreachable_upstream_returns_503(self, api_client, mock_ticket_client):
+        """A connection failure means 'try later', so 503 (DAST-06)."""
+        import httpx
+
+        mock_ticket_client.get_ticket.side_effect = httpx.ConnectError("connection refused")
+
+        result = await api_client.get("/tickets/T-123")
+
+        assert result.status_code == 503
+        assert "unavailable" in result.json()["detail"]["error"].lower()
+
+    async def test_undeclared_upstream_failure_still_500(self, api_client, mock_ticket_client):
+        """An unexpected internal exception stays 500 — it is not a gateway fault."""
+        mock_ticket_client.get_ticket.side_effect = RuntimeError("bug in our own code")
+
+        result = await api_client.get("/tickets/T-123")
+
+        assert result.status_code == 500
 
 
 @pytest.mark.asyncio

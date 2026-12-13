@@ -17,16 +17,23 @@ class Settings(BaseSettings):
     ticket_api_key: str = ""
     odoo_bridge_api_key: str = ""
     api_key: SecretStr = SecretStr("")
+    # Shared credential Prometheus sends as a bearer token on /metrics (T-52).
+    # Unset means "refuse to serve", not "serve to everyone".
+    metrics_token: SecretStr = SecretStr("")
 
     # API server
     api_host: str = "0.0.0.0"
     api_port: int = 3001
+    # Interactive docs and the OpenAPI schema are off unless asked for. They cost
+    # nothing to disable and hand an unauthenticated caller a complete map of the
+    # API (DAST D-06). Set API_DOCS_ENABLED=1 for local exploration.
+    api_docs_enabled: bool = False
 
     # HTTP client timeout (seconds)
     client_timeout: float = Field(default=30.0, ge=1.0)
 
-    # CORS — comma-separated origins or "*"
-    cors_origins: str = "*"
+    # CORS — comma-separated origins (empty disables cross-origin access)
+    cors_origins: str = ""
 
     # RabbitMQ
     rabbitmq_host: str = "localhost"
@@ -49,6 +56,11 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.1
     # Ollama-specific alias for llm_base_url
     ollama_base_url: str = ""
+    # Comma-separated allowlist for caller-supplied ChatRequest.model overrides (empty = disabled)
+    allowed_llm_models: str = ""
+    # Bound LangGraph agent supersteps per turn and resident agent cache size
+    agent_recursion_limit: int = Field(default=6, ge=1, le=25)
+    max_agent_cache: int = Field(default=20, ge=1, le=100)
 
     # Backward compatibility — used when llm_model / llm_base_url are empty
     openai_api_key: SecretStr = SecretStr("")
@@ -57,8 +69,9 @@ class Settings(BaseSettings):
     # Approval threshold for invoices requiring human approval
     approval_threshold: float = Field(default=500.0, ge=0)
 
-    # MCP server transport
+    # MCP server transport & write-tool gate (read-only by default)
     mcp_transport: str = "sse"
+    mcp_allow_writes: bool = False
 
     # Agent persistence — default to a shared file path for production
     agent_db_path: str = "/app/data/approvals.db"
@@ -75,9 +88,16 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Get the CORS origin list."""
         origins = self.cors_origins.strip()
-        if origins == "*" or not origins:
+        if not origins:
+            return []
+        if origins == "*":
             return ["*"]
         return [o.strip() for o in origins.split(",") if o.strip()]
+
+    @property
+    def allowed_llm_model_list(self) -> list[str]:
+        """Get the allowlist of caller-selectable LLM models."""
+        return [m.strip() for m in self.allowed_llm_models.split(",") if m.strip()]
 
     @field_validator("approval_threshold", mode="after")
     @classmethod
@@ -95,6 +115,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
+        # A .env shared with the rest of the stack (compose passes the same file
+        # to every service) carries variables this process does not read. Without
+        # `extra="ignore"` one unrelated variable refuses to start the service.
+        extra="ignore",
     )
 
 

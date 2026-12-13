@@ -7,6 +7,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from ..approval import ApprovalRequiredError
 from ..service import GaramaticService, ValidationError
 from .registry import get_registry
 from .types import ToolDefinition
@@ -24,6 +25,9 @@ class CreateInvoiceSchema(BaseModel):
     description: str | None = Field(
         default=None, description="Line item description (defaults to ticket description)"
     )
+    approval_id: str | None = Field(
+        default=None, description="Human approval ID when amount exceeds threshold"
+    )
 
 
 class GetInvoiceStatusSchema(BaseModel):
@@ -36,6 +40,9 @@ class PostInvoiceSchema(BaseModel):
     """Schema for post_invoice tool."""
 
     invoice_id: str = Field(..., description="The Odoo invoice ID to post")
+    approval_id: str | None = Field(
+        default=None, description="Human approval ID required to post an invoice"
+    )
 
 
 class GetInvoicePdfSchema(BaseModel):
@@ -49,6 +56,9 @@ class RegisterPaymentSchema(BaseModel):
 
     invoice_id: str = Field(..., description="The Odoo invoice ID")
     amount: float = Field(..., description="Payment amount in EUR")
+    approval_id: str | None = Field(
+        default=None, description="Human approval ID when amount exceeds threshold"
+    )
 
 
 # ------------------------------------------------------------------
@@ -62,7 +72,16 @@ async def _create_invoice(service: GaramaticService, **kwargs: Any) -> dict[str,
             ticket_id=kwargs["ticket_id"],
             amount=kwargs["amount"],
             description=kwargs.get("description"),
+            approval_id=kwargs.get("approval_id"),
+            approval_store=service.approval_store,
         )
+    except ApprovalRequiredError as e:
+        return {
+            "status": "approval_required",
+            "error": str(e),
+            "approval_id": e.approval_id,
+            "ticket_id": kwargs["ticket_id"],
+        }
     except (ValidationError, ValueError) as e:
         return {
             "status": "validation_error",
@@ -118,7 +137,19 @@ async def _get_invoice_status(service: GaramaticService, **kwargs: Any) -> dict[
 async def _post_invoice(service: GaramaticService, **kwargs: Any) -> dict[str, Any]:
     invoice_id = kwargs["invoice_id"]
     try:
-        result = await service.post_invoice(invoice_id)
+        result = await service.post_invoice(
+            invoice_id,
+            approval_id=kwargs.get("approval_id"),
+            approval_store=service.approval_store,
+            require_approval=True,
+        )
+    except ApprovalRequiredError as e:
+        return {
+            "status": "approval_required",
+            "error": str(e),
+            "approval_id": e.approval_id,
+            "invoice_id": invoice_id,
+        }
     except (ValidationError, ValueError) as e:
         return {"status": "validation_error", "error": str(e), "invoice_id": invoice_id}
     except Exception as e:
@@ -170,7 +201,19 @@ async def _register_payment(service: GaramaticService, **kwargs: Any) -> dict[st
     invoice_id = kwargs["invoice_id"]
     amount = kwargs["amount"]
     try:
-        result = await service.register_payment(invoice_id, amount)
+        result = await service.register_payment(
+            invoice_id,
+            amount,
+            approval_id=kwargs.get("approval_id"),
+            approval_store=service.approval_store,
+        )
+    except ApprovalRequiredError as e:
+        return {
+            "status": "approval_required",
+            "error": str(e),
+            "approval_id": e.approval_id,
+            "invoice_id": invoice_id,
+        }
     except (ValidationError, ValueError) as e:
         return {"status": "validation_error", "error": str(e), "invoice_id": invoice_id}
     except Exception as e:
@@ -202,6 +245,7 @@ def register_tools() -> None:
             handler=_create_invoice,
             description="Create an invoice for a ticket via the Odoo integration.",
             group="invoice",
+            approval_threshold=1.0,
             annotations=ToolAnnotations(
                 title="Create invoice",
                 readOnlyHint=False,
@@ -232,6 +276,7 @@ def register_tools() -> None:
             handler=_post_invoice,
             description="Post (confirm) an invoice in Odoo.",
             group="invoice",
+            approval_threshold=0.0,
             annotations=ToolAnnotations(
                 title="Post invoice",
                 readOnlyHint=False,
@@ -261,6 +306,7 @@ def register_tools() -> None:
             handler=_register_payment,
             description="Register a payment for an invoice in Odoo.",
             group="invoice",
+            approval_threshold=1.0,
             annotations=ToolAnnotations(
                 title="Register payment",
                 readOnlyHint=False,

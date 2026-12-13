@@ -63,10 +63,19 @@ class ApprovalStore:
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
-                approved_at TEXT
+                approved_at TEXT,
+                approver_id TEXT,
+                consumed_at TEXT
             )
             """
         )
+        # Ensure columns exist for databases created before action/approver binding
+        cursor = await self._conn.execute("PRAGMA table_info(approvals)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        if "approver_id" not in columns:
+            await self._conn.execute("ALTER TABLE approvals ADD COLUMN approver_id TEXT")
+        if "consumed_at" not in columns:
+            await self._conn.execute("ALTER TABLE approvals ADD COLUMN consumed_at TEXT")
         await self._conn.commit()
         logger.info("approval_store.initialized", db=self._db_path)
 
@@ -96,40 +105,100 @@ class ApprovalStore:
         )
         return approval_id
 
-    async def is_approved(self, approval_id: str) -> bool:
-        """Check if an approval ID is approved and not expired."""
+    async def is_approved(
+        self,
+        approval_id: str,
+        *,
+        action: str | None = None,
+        amount: float | None = None,
+    ) -> bool:
+        """Check if an approval ID is approved, unexpired, and matches action/amount."""
         if self._conn is None:
             return False
         cursor = await self._conn.execute(
             """
-            SELECT status, expires_at FROM approvals WHERE id = ?
+            SELECT action, estimated_amount, status, expires_at FROM approvals WHERE id = ?
             """,
             (approval_id,),
         )
         row = await cursor.fetchone()
         if row is None:
             return False
-        status, expires_at_str = row
+        row_action, row_amount, status, expires_at_str = row
         if status != "approved":
             return False
         expires_at = datetime.fromisoformat(expires_at_str)
-        return not datetime.now(UTC) > expires_at
+        if datetime.now(UTC) > expires_at:
+            return False
+        if action is not None and row_action != action:
+            return False
+        return not (amount is not None and amount > row_amount)
 
-    async def approve(self, approval_id: str) -> bool:
-        """Mark an approval request as approved."""
+    async def consume(
+        self,
+        approval_id: str,
+        *,
+        action: str,
+        amount: float | None = None,
+    ) -> bool:
+        """Atomically verify and consume a single-use approval grant."""
         if self._conn is None:
             return False
         cursor = await self._conn.execute(
             """
-            UPDATE approvals SET status = 'approved', approved_at = ?
+            SELECT expires_at FROM approvals WHERE id = ? AND status = 'approved'
+            """,
+            (approval_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return False
+        expires_at = datetime.fromisoformat(row[0])
+        if datetime.now(UTC) > expires_at:
+            return False
+
+        now_iso = datetime.now(UTC).isoformat()
+        update_cursor = await self._conn.execute(
+            """
+            UPDATE approvals
+            SET status = 'consumed', consumed_at = ?
+            WHERE id = ?
+              AND status = 'approved'
+              AND action = ?
+              AND (? IS NULL OR estimated_amount >= ?)
+            """,
+            (now_iso, approval_id, action, amount, amount),
+        )
+        await self._conn.commit()
+        consumed = bool(update_cursor.rowcount > 0)
+        if consumed:
+            logger.info(
+                "approval.consumed",
+                approval_id=approval_id,
+                action=action,
+                amount=amount,
+            )
+        return consumed
+
+    async def approve(self, approval_id: str, approver_id: str | None = None) -> bool:
+        """Mark an approval request as approved and record approver identity."""
+        if self._conn is None:
+            return False
+        cursor = await self._conn.execute(
+            """
+            UPDATE approvals SET status = 'approved', approved_at = ?, approver_id = ?
             WHERE id = ? AND status = 'pending'
             """,
-            (datetime.now(UTC).isoformat(), approval_id),
+            (datetime.now(UTC).isoformat(), approver_id, approval_id),
         )
         await self._conn.commit()
         approved = bool(cursor.rowcount > 0)
         if approved:
-            logger.info("approval.approved", approval_id=approval_id)
+            logger.info(
+                "approval.approved",
+                approval_id=approval_id,
+                approver_id=approver_id,
+            )
         return approved
 
     async def reject(self, approval_id: str) -> bool:

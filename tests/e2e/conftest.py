@@ -48,13 +48,28 @@ async def e2e_service(fake_ticket_client, fake_odoo_client, fake_mq):
     return GaramaticService(fake_ticket_client, fake_odoo_client, fake_mq, approval_store=store)
 
 
+E2E_API_KEY = "e2e-test-key"
+
+
 @pytest_asyncio.fixture
-async def api_client(e2e_service):
-    """Create FastAPI test client with fake-backed service."""
+async def api_client(e2e_service, monkeypatch):
+    """Create an authenticated FastAPI test client with a fake-backed service.
+
+    The API fails closed without API_KEY, so tests configure one and send it.
+    """
+    from agentic_service.config import get_settings
+
+    monkeypatch.setenv("API_KEY", E2E_API_KEY)
+    get_settings.cache_clear()
     fastapi_app.state.service = e2e_service
     transport = ASGITransport(app=fastapi_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {E2E_API_KEY}"},
+    ) as client:
         yield client
+    get_settings.cache_clear()
 
 
 @pytest_asyncio.fixture

@@ -268,22 +268,21 @@ class GaramaticAgent:
 
         state = await agent.aget_state(self.config)
         existing = state.values.get("messages", []) if state.values else []
-        system_prompt = _build_system_prompt()
         if existing:
-            messages: list[Any] = [
-                SystemMessage(content=system_prompt),
-                *existing,
-                HumanMessage(content=message),
-            ]
+            messages: list[Any] = [HumanMessage(content=message)]
         else:
             messages = [
-                SystemMessage(content=system_prompt),
+                SystemMessage(content=_build_system_prompt()),
                 HumanMessage(content=message),
             ]
 
+        invoke_config = {
+            **self.config,
+            "recursion_limit": get_settings().agent_recursion_limit,
+        }
         result = await agent.ainvoke(
             {"messages": messages},
-            config=self.config,
+            config=invoke_config,
         )
 
         for msg in reversed(result["messages"]):
@@ -309,25 +308,24 @@ class GaramaticAgent:
 
         state = await agent.aget_state(self.config)
         existing = state.values.get("messages", []) if state.values else []
-        system_prompt = _build_system_prompt()
         if existing:
-            messages: list[Any] = [
-                SystemMessage(content=system_prompt),
-                *existing,
-                HumanMessage(content=message),
-            ]
+            messages: list[Any] = [HumanMessage(content=message)]
         else:
             messages = [
-                SystemMessage(content=system_prompt),
+                SystemMessage(content=_build_system_prompt()),
                 HumanMessage(content=message),
             ]
 
         full_response = ""
         seen_tools: set[str] = set()
+        invoke_config = {
+            **self.config,
+            "recursion_limit": get_settings().agent_recursion_limit,
+        }
 
         async for event in agent.astream(
             {"messages": messages},
-            config=self.config,
+            config=invoke_config,
         ):
             for node_name, node_data in event.items():
                 if node_name == "agent":

@@ -155,16 +155,28 @@ def _create_mcp_wrapper(
     return wrapper
 
 
+def _is_read_only_tool(tool: ToolDefinition) -> bool:
+    """Return True if the tool explicitly declares readOnlyHint=True."""
+    ann = tool.annotations
+    if ann is None:
+        return False
+    if isinstance(ann, dict):
+        return bool(ann.get("readOnlyHint", False))
+    return bool(getattr(ann, "readOnlyHint", False))
+
+
 class McpAdapter:
-    """Auto-registers all tools from a registry onto a FastMCP instance."""
+    """Auto-registers tools from a registry onto a FastMCP instance."""
 
     def __init__(self, registry: ToolRegistry, mcp: Any) -> None:
         self._registry = registry
         self._mcp = mcp
 
-    def register_all(self, get_service: Any) -> None:
-        """Register every tool in the registry with the MCP server."""
+    def register_all(self, get_service: Any, *, read_only: bool = False) -> None:
+        """Register tools in the registry with the MCP server."""
         for tool in self._registry.all_tools():
+            if read_only and not _is_read_only_tool(tool):
+                continue
             wrapper = _create_mcp_wrapper(tool, get_service)
             kwargs: dict[str, Any] = {}
             if tool.annotations is not None:
