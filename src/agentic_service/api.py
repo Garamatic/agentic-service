@@ -27,7 +27,14 @@ from pydantic import BaseModel, EmailStr, Field
 from .agent import GaramaticAgent
 from .approval import ApprovalRequiredError
 from .config import get_settings
-from .delegation import HEADER_NAME, set_delegation_token
+from .delegation import (
+    HEADER_NAME,
+    InvalidThreadIdError,
+    resolve_subject,
+    scoped_thread_id,
+    set_delegation_token,
+    validate_thread_id,
+)
 from .service import (
     GaramaticService,
     NotFoundError,
@@ -462,6 +469,41 @@ def _get_thread_store() -> ThreadStore:
     return cast(ThreadStore, store)
 
 
+async def _current_subject(rid: str) -> str:
+    """The staff member this request is made for, or refuse the request.
+
+    A key-only caller is a ``Service`` principal — the event consumer, a
+    background job — and has no conversation to own. Before AI-04 such a caller
+    could read and continue *anybody's* thread, because a thread was identified
+    by a name the caller chose. It now takes a subject that the issuer vouched
+    for, resolved from the delegation token this service forwards but cannot
+    read.
+
+    ``app.state.subject_resolver`` exists so tests can answer without an HTTP
+    round trip; in production it is :func:`delegation.resolve_subject`.
+    """
+    resolver = getattr(app.state, "subject_resolver", None)
+    subject = await (resolver() if resolver is not None else resolve_subject())
+    if not subject:
+        raise HTTPException(
+            status_code=403,
+            detail=create_error_response(
+                rid, "A staff identity is required for conversations"
+            ),
+        )
+    return cast(str, subject)
+
+
+def _scope_thread(subject: str, thread_id: str, rid: str) -> str:
+    """Namespace the caller's thread id under its verified subject (AI-04)."""
+    try:
+        return scoped_thread_id(subject, validate_thread_id(thread_id))
+    except InvalidThreadIdError as exc:
+        raise HTTPException(
+            status_code=400, detail=create_error_response(rid, str(exc))
+        ) from exc
+
+
 @app.get("/health")
 @api_error_handler("health_check")
 async def health_check() -> dict[str, Any]:
@@ -712,6 +754,8 @@ async def api_agent_chat(request: ChatRequest, http_request: Request) -> dict[st
     # Who this conversation is for, forwarded verbatim on every tool call (AI-03).
     set_delegation_token(http_request.headers.get(HEADER_NAME))
     rid = generate_request_id()
+    subject = await _current_subject(rid)
+    scoped = _scope_thread(subject, request.thread_id, rid)
     config = get_settings()
     selected_model = _resolve_requested_model(request.model, rid)
 
@@ -726,18 +770,18 @@ async def api_agent_chat(request: ChatRequest, http_request: Request) -> dict[st
         ) from e
 
     service = _get_service()
-    logger.info("api.agent_chat", thread_id=request.thread_id, request_id=rid)
+    logger.info("api.agent_chat", thread_id=scoped, request_id=rid)
 
     agent_cache = getattr(app.state, "agent_cache", {})
-    agent = agent_cache.get(request.thread_id)
+    agent = agent_cache.get(scoped)
     if agent is None or (selected_model and agent._model != selected_model):
         # Evict old agent if model changed
-        if request.thread_id in agent_cache:
-            old_agent = agent_cache.pop(request.thread_id)
+        if scoped in agent_cache:
+            old_agent = agent_cache.pop(scoped)
             with suppress(Exception):
                 await old_agent.close()
-        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=selected_model)
-        agent_cache[request.thread_id] = agent
+        agent = GaramaticAgent(service=service, thread_id=scoped, model=selected_model)
+        agent_cache[scoped] = agent
         max_cache = config.max_agent_cache
         while len(agent_cache) > max_cache:
             oldest_thread_id = next(iter(agent_cache))
@@ -770,7 +814,8 @@ async def api_agent_chat(request: ChatRequest, http_request: Request) -> dict[st
     try:
         thread_store = _get_thread_store()
         title = request.message[:60] if len(request.message) <= 60 else request.message[:57] + "..."
-        await thread_store.upsert(request.thread_id, title=title)
+        await thread_store.upsert(scoped, title=title, owner=subject,
+                                   client_thread_id=request.thread_id)
     except Exception:
         logger.warning("thread_store.upsert_failed", thread_id=request.thread_id)
 
@@ -788,6 +833,8 @@ async def api_agent_chat_stream(request: ChatRequest, http_request: Request) -> 
     # streams still carry the staff member's identity (AI-03).
     set_delegation_token(http_request.headers.get(HEADER_NAME))
     rid = generate_request_id()
+    subject = await _current_subject(rid)
+    scoped = _scope_thread(subject, request.thread_id, rid)
     config = get_settings()
     selected_model = _resolve_requested_model(request.model, rid)
     is_debug = config.log_level.upper() == "DEBUG"
@@ -806,18 +853,18 @@ async def api_agent_chat_stream(request: ChatRequest, http_request: Request) -> 
         return StreamingResponse(_error_stream(), media_type="text/event-stream")
 
     service = _get_service()
-    logger.info("api.agent_chat_stream", thread_id=request.thread_id, request_id=rid)
+    logger.info("api.agent_chat_stream", thread_id=scoped, request_id=rid)
 
     agent_cache = getattr(app.state, "agent_cache", {})
-    agent = agent_cache.get(request.thread_id)
+    agent = agent_cache.get(scoped)
     if agent is None or (selected_model and agent._model != selected_model):
         # Evict old agent if model changed
-        if request.thread_id in agent_cache:
-            old_agent = agent_cache.pop(request.thread_id)
+        if scoped in agent_cache:
+            old_agent = agent_cache.pop(scoped)
             with suppress(Exception):
                 await old_agent.close()
-        agent = GaramaticAgent(service=service, thread_id=request.thread_id, model=selected_model)
-        agent_cache[request.thread_id] = agent
+        agent = GaramaticAgent(service=service, thread_id=scoped, model=selected_model)
+        agent_cache[scoped] = agent
         max_cache = config.max_agent_cache
         while len(agent_cache) > max_cache:
             oldest_thread_id = next(iter(agent_cache))
@@ -847,7 +894,8 @@ async def api_agent_chat_stream(request: ChatRequest, http_request: Request) -> 
                 if len(request.message) <= 60
                 else request.message[:57] + "..."
             )
-            await thread_store.upsert(request.thread_id, title=title)
+            await thread_store.upsert(scoped, title=title, owner=subject,
+                                   client_thread_id=request.thread_id)
         except Exception:
             logger.warning("thread_store.upsert_failed", thread_id=request.thread_id)
 
@@ -861,12 +909,22 @@ async def api_agent_chat_stream(request: ChatRequest, http_request: Request) -> 
 @app.get("/agent/threads")
 @api_error_handler("list_threads")
 async def api_list_threads(
+    request: Request,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
-    """List conversation threads with metadata."""
+    """List the caller's own conversation threads.
+
+    Only threads owned by the resolved subject, never a global list: thread ids
+    are client-chosen, so a global list handed one staff member the names of
+    everyone else's conversations (AI-04).
+    """
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    rid = generate_request_id()
+    subject = await _current_subject(rid)
+
     store = _get_thread_store()
-    threads = await store.list_threads(limit=limit, offset=offset)
+    threads = await store.list_threads(limit=limit, offset=offset, owner=subject)
     return {
         "threads": threads,
         "count": len(threads),
@@ -875,13 +933,21 @@ async def api_list_threads(
 
 @app.get("/agent/threads/{thread_id}")
 @api_error_handler("get_thread", not_found_message="Thread not found")
-async def api_get_thread(thread_id: str) -> dict[str, Any]:
-    """Get a single thread's metadata and messages."""
+async def api_get_thread(thread_id: str, request: Request) -> dict[str, Any]:
+    """Get one of the caller's own threads, metadata and messages."""
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    rid = generate_request_id()
+    subject = await _current_subject(rid)
+    scoped = _scope_thread(subject, thread_id, rid)
+
     store = _get_thread_store()
-    meta = await store.get_thread(thread_id)
+    meta = await store.get_thread(scoped)
     if meta is None:
+        # Another subject's thread is "not found" rather than "forbidden": the
+        # scoped key already makes it unreachable, and a 403 would confirm that
+        # a conversation exists under that name.
         raise NotFoundError("Thread not found")
-    messages = await store.get_messages(thread_id)
+    messages = await store.get_messages(scoped)
     return {
         "thread_id": thread_id,
         "metadata": meta,
@@ -891,17 +957,22 @@ async def api_get_thread(thread_id: str) -> dict[str, Any]:
 
 @app.delete("/agent/threads/{thread_id}")
 @api_error_handler("delete_thread", not_found_message="Thread not found")
-async def api_delete_thread(thread_id: str) -> dict[str, Any]:
-    """Delete a thread and its metadata."""
+async def api_delete_thread(thread_id: str, request: Request) -> dict[str, Any]:
+    """Delete one of the caller's own threads."""
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    rid = generate_request_id()
+    subject = await _current_subject(rid)
+    scoped = _scope_thread(subject, thread_id, rid)
+
     store = _get_thread_store()
-    deleted = await store.delete_thread(thread_id)
+    deleted = await store.delete_thread(scoped)
     if not deleted:
         raise NotFoundError("Thread not found")
 
-    # Also evict from agent cache
+    # Also evict from agent cache, which is keyed by the same scoped id
     agent_cache = getattr(app.state, "agent_cache", {})
-    if thread_id in agent_cache:
-        agent = agent_cache.pop(thread_id)
+    if scoped in agent_cache:
+        agent = agent_cache.pop(scoped)
         with suppress(Exception):
             await agent.close()
         app.state.agent_cache = agent_cache

@@ -23,6 +23,11 @@ from agentic_service.config import get_settings
 from agentic_service.service import GaramaticService
 
 
+async def _staff_subject() -> str:
+    """A resolved staff identity, standing in for the issuer's answer (AI-04)."""
+    return "staff-1"
+
+
 @pytest.fixture
 def _clear_settings_cache():
     get_settings.cache_clear()
@@ -39,6 +44,7 @@ class TestModelOverrideAllowlist:
         monkeypatch.delenv("ALLOWED_LLM_MODELS", raising=False)
         get_settings.cache_clear()
         app.state.service = GaramaticService(AsyncMock(), None, None)
+        app.state.subject_resolver = _staff_subject
         try:
             async with AsyncClient(
                 transport=ASGITransport(app=app),
@@ -54,6 +60,7 @@ class TestModelOverrideAllowlist:
                     assert "not allowed" in resp.text.lower()
         finally:
             app.state.service = None
+            app.state.subject_resolver = None
 
 
 class TestRecursionLimitAndSystemMessage:
@@ -133,7 +140,10 @@ class TestSseErrorSanitization:
                 yield  # pragma: no cover
 
         app.state.service = GaramaticService(AsyncMock(), None, None)
-        app.state.agent_cache = {"t-err": FailingAgent()}
+        app.state.subject_resolver = _staff_subject
+        # Threads are scoped by the verified subject (AI-04), so the cache key is
+        # the scoped id rather than the client-chosen one.
+        app.state.agent_cache = {"staff-1:t-err": FailingAgent()}
         try:
             async with AsyncClient(
                 transport=ASGITransport(app=app),
@@ -150,3 +160,4 @@ class TestSseErrorSanitization:
         finally:
             app.state.service = None
             app.state.agent_cache = {}
+            app.state.subject_resolver = None
