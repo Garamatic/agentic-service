@@ -31,11 +31,34 @@ HEADER_NAME = "X-Agent-Delegation"
 SCOPE_SEPARATOR = ":"
 
 _delegation_token: ContextVar[str | None] = ContextVar("agent_delegation_token", default=None)
+_request_subject: ContextVar[str | None] = ContextVar("agent_subject", default=None)
 
 
 def set_delegation_token(token: str | None) -> None:
     """Bind (or clear) the token for the current request."""
     _delegation_token.set(token or None)
+    if not token:
+        # A new request has no subject until it resolves one. Clearing here keeps
+        # the two in step, so a task can never inherit its predecessor's identity.
+        _request_subject.set(None)
+
+
+def current_subject() -> str | None:
+    """The resolved subject for this request, if one has been resolved.
+
+    Synchronous on purpose: the audit record for a tool call is written from a
+    sync code path, and it must not have to make an HTTP call to name the person.
+    """
+    return _request_subject.get()
+
+
+def set_subject(subject: str | None) -> None:
+    """Record the subject this request acts for.
+
+    Only :func:`resolve_subject` should call this with a value that came from the
+    issuer. Anything else would be this service naming itself.
+    """
+    _request_subject.set(subject or None)
 
 
 def current_delegation_token() -> str | None:
@@ -128,10 +151,12 @@ async def resolve_subject() -> str | None:
     """
     token = current_delegation_token()
     if not token:
+        set_subject(None)
         return None
 
     cached = _identity_cache.get(token)
     if cached is not None:
+        set_subject(cached)
         return cached
 
     subject = await _ask_issuer(token)
@@ -139,4 +164,5 @@ async def resolve_subject() -> str | None:
         if len(_identity_cache) >= _MAX_CACHED_SUBJECTS:
             _identity_cache.clear()
         _identity_cache[token] = subject
+        set_subject(subject)
     return subject

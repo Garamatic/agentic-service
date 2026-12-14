@@ -65,7 +65,9 @@ class ApprovalStore:
                 expires_at TEXT NOT NULL,
                 approved_at TEXT,
                 approver_id TEXT,
-                consumed_at TEXT
+                consumed_at TEXT,
+                rejected_at TEXT,
+                rejected_by TEXT
             )
             """
         )
@@ -76,6 +78,10 @@ class ApprovalStore:
             await self._conn.execute("ALTER TABLE approvals ADD COLUMN approver_id TEXT")
         if "consumed_at" not in columns:
             await self._conn.execute("ALTER TABLE approvals ADD COLUMN consumed_at TEXT")
+        if "rejected_at" not in columns:
+            await self._conn.execute("ALTER TABLE approvals ADD COLUMN rejected_at TEXT")
+        if "rejected_by" not in columns:
+            await self._conn.execute("ALTER TABLE approvals ADD COLUMN rejected_by TEXT")
         await self._conn.commit()
         logger.info("approval_store.initialized", db=self._db_path)
 
@@ -180,6 +186,21 @@ class ApprovalStore:
             )
         return consumed
 
+    async def get(self, approval_id: str) -> dict[str, Any] | None:
+        """Read one approval row, with the columns as stored.
+
+        The record is the evidence for the decision, so it is readable rather
+        than only queryable through the private connection.
+        """
+        if self._conn is None:
+            return None
+        import aiosqlite
+
+        self._conn.row_factory = aiosqlite.Row
+        cursor = await self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
     async def approve(self, approval_id: str, approver_id: str | None = None) -> bool:
         """Mark an approval request as approved and record approver identity."""
         if self._conn is None:
@@ -201,18 +222,22 @@ class ApprovalStore:
             )
         return approved
 
-    async def reject(self, approval_id: str) -> bool:
-        """Mark an approval request as rejected."""
+    async def reject(self, approval_id: str, rejected_by: str | None = None) -> bool:
+        """Mark an approval request as rejected and record who decided."""
         if self._conn is None:
             return False
         cursor = await self._conn.execute(
-            "UPDATE approvals SET status = 'rejected' WHERE id = ? AND status = 'pending'",
-            (approval_id,),
+            """
+            UPDATE approvals
+            SET status = 'rejected', rejected_at = ?, rejected_by = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (datetime.now(UTC).isoformat(), rejected_by, approval_id),
         )
         await self._conn.commit()
         rejected = bool(cursor.rowcount > 0)
         if rejected:
-            logger.info("approval.rejected", approval_id=approval_id)
+            logger.info("approval.rejected", approval_id=approval_id, rejected_by=rejected_by)
         return rejected
 
     async def close(self) -> None:

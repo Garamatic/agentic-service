@@ -88,15 +88,27 @@ class TestApiAuthFailClosed:
             app.state.service = None
 
     @pytest.mark.asyncio
-    async def test_approve_endpoint_records_approver_id(
+    async def test_approve_endpoint_records_the_delegated_subject(
         self, monkeypatch, _clear_settings_cache
     ) -> None:
+        """The approver is a person, not a header (T-06).
+
+        This test used to assert the opposite: that a caller could name the
+        approver in ``X-Approver-Id``. That is the defect, so the assertion is
+        inverted rather than deleted — the header is now ignored, and a caller
+        with no subject is refused.
+        """
         monkeypatch.setenv("API_KEY", "super-secret-key")
         get_settings.cache_clear()
         store = ApprovalStore(":memory:")
         await store.initialize()
         approval_id = await store.create_request("resolve_ticket:T-1", 1000.0)
         app.state.service = GaramaticService(AsyncMock(), None, None, approval_store=store)
+
+        async def _subject() -> str:
+            return "serge@desgoffe.gov"
+
+        app.state.subject_resolver = _subject
         try:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
@@ -109,15 +121,23 @@ class TestApiAuthFailClosed:
                     },
                 )
                 assert resp.status_code == 200
-                assert resp.json()["approver_id"] == "ops-lead@garamatic.example"
+                assert resp.json()["approver_id"] == "serge@desgoffe.gov"
 
-            cursor = await store._conn.execute(
-                "SELECT approver_id FROM approvals WHERE id = ?", (approval_id,)
-            )
-            row = await cursor.fetchone()
-            assert row == ("ops-lead@garamatic.example",)
+                # With no subject, the same request is refused and nothing is
+                # approved: the shared key alone cannot decide for somebody.
+                app.state.subject_resolver = None
+                second = await store.create_request("resolve_ticket:T-2", 1000.0)
+                refused = await client.post(
+                    f"/approvals/{second}/approve",
+                    headers={"Authorization": "Bearer super-secret-key"},
+                )
+                assert refused.status_code == 403
+                assert (await store.get(second))["status"] == "pending"
+
+            assert (await store.get(approval_id))["approver_id"] == "serge@desgoffe.gov"
         finally:
             app.state.service = None
+            app.state.subject_resolver = None
             await store.close()
 
 

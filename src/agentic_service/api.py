@@ -33,6 +33,7 @@ from .delegation import (
     resolve_subject,
     scoped_thread_id,
     set_delegation_token,
+    set_subject,
     validate_thread_id,
 )
 from .service import (
@@ -479,16 +480,23 @@ async def _current_subject(rid: str) -> str:
     for, resolved from the delegation token this service forwards but cannot
     read.
 
+    Approvals use it for the same reason: an approval is a decision by a person,
+    so it needs the person, not the key (VULN-52).
+
     ``app.state.subject_resolver`` exists so tests can answer without an HTTP
     round trip; in production it is :func:`delegation.resolve_subject`.
     """
     resolver = getattr(app.state, "subject_resolver", None)
     subject = await (resolver() if resolver is not None else resolve_subject())
+    if subject:
+        # Bound for the request so a tool call can name its caller when it is
+        # audited, without an HTTP round trip from a sync code path (T-14).
+        set_subject(subject)
     if not subject:
         raise HTTPException(
             status_code=403,
             detail=create_error_response(
-                rid, "A staff identity is required for conversations"
+                rid, "A staff identity is required for this request"
             ),
         )
     return cast(str, subject)
@@ -983,15 +991,24 @@ async def api_delete_thread(thread_id: str, request: Request) -> dict[str, Any]:
 @app.post("/approvals/{approval_id}/approve")
 @api_error_handler("approve")
 async def api_approve(approval_id: str, request: Request) -> dict[str, Any]:
-    """Approve a pending approval request."""
+    """Approve a pending approval request.
+
+    The approver is the person the delegation token names, and nobody else. It
+    used to come from the caller-supplied ``X-Approver-Id`` header, defaulting to
+    ``api-operator``: any key holder could approve a payment and sign a colleague's
+    name to it, and the audit row would look authoritative (T-06).
+    """
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    rid = generate_request_id()
+    approver_id = await _current_subject(rid)
+
     service = _get_service()
     store = service.approval_store
     if store is None:
         raise HTTPException(
             status_code=503,
-            detail=create_error_response(generate_request_id(), "Approval store not available"),
+            detail=create_error_response(rid, "Approval store not available"),
         )
-    approver_id = request.headers.get("X-Approver-Id", "").strip() or "api-operator"
     success = await store.approve(approval_id, approver_id=approver_id)
     if not success:
         raise HTTPException(
@@ -1005,16 +1022,20 @@ async def api_approve(approval_id: str, request: Request) -> dict[str, Any]:
 
 @app.post("/approvals/{approval_id}/reject")
 @api_error_handler("reject")
-async def api_reject(approval_id: str) -> dict[str, Any]:
-    """Reject a pending approval request."""
+async def api_reject(approval_id: str, request: Request) -> dict[str, Any]:
+    """Reject a pending approval request, recording who decided."""
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    rid = generate_request_id()
+    rejected_by = await _current_subject(rid)
+
     service = _get_service()
     store = service.approval_store
     if store is None:
         raise HTTPException(
             status_code=503,
-            detail=create_error_response(generate_request_id(), "Approval store not available"),
+            detail=create_error_response(rid, "Approval store not available"),
         )
-    success = await store.reject(approval_id)
+    success = await store.reject(approval_id, rejected_by=rejected_by)
     if not success:
         raise HTTPException(
             status_code=404,
@@ -1022,7 +1043,7 @@ async def api_reject(approval_id: str) -> dict[str, Any]:
                 generate_request_id(), "Approval request not found or already processed"
             ),
         )
-    return {"approval_id": approval_id, "status": "rejected"}
+    return {"approval_id": approval_id, "status": "rejected", "rejected_by": rejected_by}
 
 
 def main() -> None:

@@ -49,6 +49,7 @@ async def e2e_service(fake_ticket_client, fake_odoo_client, fake_mq):
 
 
 E2E_API_KEY = "e2e-test-key"
+E2E_STAFF_SUBJECT = "e2e-staff@desgoffe.gov"
 
 
 @pytest_asyncio.fixture
@@ -62,6 +63,16 @@ async def api_client(e2e_service, monkeypatch):
     monkeypatch.setenv("API_KEY", E2E_API_KEY)
     get_settings.cache_clear()
     fastapi_app.state.service = e2e_service
+
+    # A human decision needs a human: /approvals/* takes the approver from the
+    # delegated subject (T-06). A staff session would supply one; these end-to-end
+    # tests are about the approval flow, so the subject is pinned here rather than
+    # every call carrying a token. `test_approval_identity.py` covers the identity
+    # property itself.
+    async def _staff_subject() -> str:
+        return E2E_STAFF_SUBJECT
+
+    fastapi_app.state.subject_resolver = _staff_subject
     transport = ASGITransport(app=fastapi_app)
     async with AsyncClient(
         transport=transport,
@@ -69,6 +80,7 @@ async def api_client(e2e_service, monkeypatch):
         headers={"Authorization": f"Bearer {E2E_API_KEY}"},
     ) as client:
         yield client
+    fastapi_app.state.subject_resolver = None
     get_settings.cache_clear()
 
 

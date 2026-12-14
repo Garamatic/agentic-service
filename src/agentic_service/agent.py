@@ -15,6 +15,7 @@ Usage:
 import asyncio
 import contextlib
 import os
+import time
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
@@ -30,6 +31,7 @@ from typing_extensions import TypedDict
 
 from .agent_toolkit import AgentToolkit
 from .config import get_settings
+from .delegation import current_subject
 from .llm_adapter import build_llm
 from .service import GaramaticService, create_service
 
@@ -138,32 +140,88 @@ async def _get_checkpointer() -> BaseCheckpointSaver[Any]:
 
 
 class SafeToolNode(ToolNode):
-    """ToolNode that catches malformed tool calls and returns structured errors.
+    """ToolNode that records every call and survives a malformed request.
 
-    Small models (2B) sometimes emit invalid JSON or hallucinate field names.
-    Instead of crashing the graph, we return a ``ToolMessage`` with a helpful
-    error so the model can retry.
+    Two jobs, both of which have to sit here because this is the single path a
+    tool call takes:
+
+    * **Record it.** Before this, a successful tool call left nothing behind, so
+      an action taken because a doctored ticket asked for it looked exactly like
+      one a staff member asked for — a repudiation gap in the middle of an
+      approval workflow (T-14). The record names the delegated subject, the
+      tool, the argument *names* (never their values: those carry citizen data)
+      and the outcome.
+    * **Catch it.** Small models emit invalid JSON and invented field names. A
+      failed call returns a ``ToolMessage`` the model can retry from instead of
+      ending the conversation with a stack trace.
+
+    Both overrides carry the parent's signature on purpose: LangGraph calls
+    ``_arun_one(call, input_type, tool_runtime)`` from the async path this agent
+    actually uses. An override written against the older ``(call, config)``
+    signature is never called — it did not raise, it simply did nothing, and the
+    malformed-call protection that had been "in place" was dead code until this
+    was measured against the installed library.
     """
 
-    def _run_one(self, call, config):
+    @staticmethod
+    def _thread_id(tool_runtime: Any) -> str:
+        config = getattr(tool_runtime, "config", None) or {}
+        return (config.get("configurable") or {}).get("thread_id", "")
+
+    def _audit(
+        self,
+        call: dict[str, Any],
+        thread_id: str,
+        started: float,
+        outcome: str,
+        error: str = "",
+    ) -> None:
+        logger.info(
+            "agent.tool_call",
+            tool=call.get("name", "unknown"),
+            subject=current_subject() or "",
+            thread_id=thread_id,
+            outcome=outcome,
+            arg_keys=sorted((call.get("args") or {}).keys()),
+            error=error,
+            duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+
+    @staticmethod
+    def _failure(call: dict[str, Any], error_msg: str) -> ToolMessage:
+        return ToolMessage(
+            content=(
+                f"Tool call failed: {error_msg}. "
+                "Please use the exact field names defined in the tool schema. "
+                "Do NOT pass 'ctx' or 'data' as fields."
+            ),
+            name=call.get("name", "unknown"),
+            tool_call_id=call.get("id", "unknown"),
+        )
+
+    def _run_one(self, call, input_type, tool_runtime):  # type: ignore[no-untyped-def]
+        started = time.perf_counter()
+        thread_id = self._thread_id(tool_runtime)
         try:
-            return super()._run_one(call, config)
+            result = super()._run_one(call, input_type, tool_runtime)
         except Exception as e:
-            error_msg = str(e)
-            logger.warning(
-                "agent.tool_call_failed",
-                tool=call.get("name", "unknown"),
-                error=error_msg,
-            )
-            return ToolMessage(
-                content=(
-                    f"Tool call failed: {error_msg}. "
-                    "Please use the exact field names defined in the tool schema. "
-                    "Do NOT pass 'ctx' or 'data' as fields."
-                ),
-                name=call.get("name", "unknown"),
-                tool_call_id=call.get("id", "unknown"),
-            )
+            self._audit(call, thread_id, started, "failed", type(e).__name__)
+            return self._failure(call, str(e))
+
+        self._audit(call, thread_id, started, "ok")
+        return result
+
+    async def _arun_one(self, call, input_type, tool_runtime):  # type: ignore[no-untyped-def]
+        started = time.perf_counter()
+        thread_id = self._thread_id(tool_runtime)
+        try:
+            result = await super()._arun_one(call, input_type, tool_runtime)
+        except Exception as e:
+            self._audit(call, thread_id, started, "failed", type(e).__name__)
+            return self._failure(call, str(e))
+
+        self._audit(call, thread_id, started, "ok")
+        return result
 
 
 def create_agent(

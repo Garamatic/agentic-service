@@ -34,7 +34,6 @@ from agentic_service.delegation import (
 from agentic_service.service import GaramaticService
 from agentic_service.thread_store import ThreadStore
 
-
 # ----------------------------------------------------------------------
 # The scoping primitive
 # ----------------------------------------------------------------------
