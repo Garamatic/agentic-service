@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 from .config import Settings
+from .egress import assert_egress_allowed
 
 
 class LLMProvider(StrEnum):
@@ -39,8 +40,13 @@ def build_llm(config: Settings, model_override: str = "") -> Any:
         A LangChain chat model instance (ChatOpenAI, ChatOllama, …).
 
     Raises:
-        ValueError: If the provider is unsupported or mis-configured.
+        ValueError: If the provider is unsupported, mis-configured, or
+            third-party without an explicit acknowledgement (T-22).
     """
+    # Also enforced here, not only in validate_llm_config: a caller that builds
+    # a model directly must not bypass the egress decision.
+    assert_egress_allowed(config)
+
     provider = config.llm_provider
     model = model_override or config.llm_model or config.openai_model
     base_url = _resolve_base_url(config)
@@ -91,8 +97,12 @@ def validate_llm_config(config: Settings) -> None:
     """Validate that the LLM configuration is usable.
 
     Raises:
-        ValueError: With a human-readable message if something is missing.
+        ValueError: With a human-readable message if something is missing, or
+            if a third-party provider was selected without an explicit
+            acknowledgement (T-22).
     """
+    assert_egress_allowed(config)
+
     provider = config.llm_provider
     model = config.llm_model or config.openai_model
     base_url = _resolve_base_url(config)

@@ -49,8 +49,16 @@ class Settings(BaseSettings):
     # Logging
     log_level: str = "INFO"
 
-    # LLM Provider (openai, openrouter, ollama, llamacpp)
-    llm_provider: str = "openai"
+    # LLM Provider (openai, openrouter, ollama, llamacpp).
+    # Defaults to the local server: an unset variable must not silently ship
+    # ticket and customer text to a third party (T-22).
+    llm_provider: str = "llamacpp"
+    #: Acknowledges that ticket data will leave for a third-party model. Unset
+    #: means "refuse", not "send anyway" (T-22).
+    allow_third_party_llm: bool = False
+    #: Replace emails, phone numbers and IBANs in what a third-party model sees.
+    #: Local providers are never redacted — the model is inside the boundary.
+    redact_pii_for_third_party: bool = True
     llm_model: str = ""
     llm_base_url: str = ""
     llm_temperature: float = 0.1

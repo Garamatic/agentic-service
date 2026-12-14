@@ -32,6 +32,7 @@ from typing_extensions import TypedDict
 from .agent_toolkit import AgentToolkit
 from .config import get_settings
 from .delegation import current_subject
+from .egress import assert_egress_allowed, is_third_party, redact_messages
 from .llm_adapter import build_llm
 from .service import GaramaticService, create_service
 
@@ -249,13 +250,22 @@ def create_agent(
         return "__end__"
 
     config = get_settings()
+    assert_egress_allowed(config)
     model = build_llm(config, model_override=model_name)
     model_with_tools = model.bind_tools(tools)
+
+    # T-22: everything the model sees passes through this node, so a third-party
+    # provider is given a minimised copy while the checkpoint keeps the real
+    # record for our own audit trail.
+    minimise_egress = is_third_party(config) and config.redact_pii_for_third_party
+
+    def _outbound(messages: list[Any]) -> list[Any]:
+        return redact_messages(messages) if minimise_egress else messages
 
     def call_model(state: AgentState) -> dict[str, Any]:
         """Call the LLM with current state."""
         messages = state["messages"]
-        response = model_with_tools.invoke(messages)
+        response = model_with_tools.invoke(_outbound(messages))
         return {"messages": [response]}
 
     workflow = StateGraph(AgentState)
