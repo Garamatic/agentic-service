@@ -349,6 +349,31 @@ class TestErrorHandling:
         assert result.status_code == 502
         assert "upstream" in result.json()["detail"]["error"].lower()
 
+    async def test_invoice_for_unknown_ticket_is_404_not_502(self, api_client, mock_ticket_client):
+        """Two error branches, one mapper (VULN-79).
+
+        The decorator translated `UpstreamError` correctly and answered 502 for
+        every raw `httpx.HTTPStatusError` regardless of its status. `queue_invoice`
+        reaches the ticket API through the second path, so asking for an invoice on
+        a ticket that does not exist was reported as a gateway fault — and a caller
+        (or a retry policy) would treat a 502 as worth retrying, forever.
+        """
+        import httpx
+
+        request = httpx.Request("GET", "http://ticket-masala/api/v1/work-items/unknown")
+        response = httpx.Response(404, request=request)
+        mock_ticket_client.get_ticket.side_effect = httpx.HTTPStatusError(
+            "no such ticket", request=request, response=response
+        )
+
+        result = await api_client.post(
+            "/invoices/unknown", json={"amount": 10.0, "description": "x"}
+        )
+
+        assert result.status_code == 404, (
+            f"a missing ticket must be 404, got {result.status_code}"
+        )
+
     async def test_upstream_bad_request_stays_400(self, api_client, mock_ticket_client):
         """An upstream 400 means *our caller* sent something invalid — not a gateway fault."""
         import httpx

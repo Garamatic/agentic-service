@@ -161,14 +161,21 @@ def api_error_handler(
                     status_code=500, detail=create_error_response(rid, "Failed to process request")
                 ) from None
             except httpx.HTTPStatusError as e:
+                # Same translation as the UpstreamError branch above. This one
+                # answered 502 for *every* upstream status, so a client asking for
+                # an invoice on a ticket that does not exist was told the gateway
+                # had broken — and a retry policy would retry a 404 forever
+                # (VULN-79). Two branches, one mapper: they had drifted apart.
                 logger.error(
                     f"api.{op_name}_upstream_status",
                     upstream_status=e.response.status_code,
                     request_id=rid,
                 )
                 raise HTTPException(
-                    status_code=502,
-                    detail=create_error_response(rid, "Upstream service returned an error"),
+                    status_code=_gateway_status_for(e.response.status_code),
+                    detail=create_error_response(
+                        rid, _gateway_message_for(e.response.status_code)
+                    ),
                 ) from None
             except httpx.TransportError as e:
                 logger.error(f"api.{op_name}_unreachable", error=str(e), request_id=rid)
@@ -395,6 +402,30 @@ async def auth_middleware(
 # responses went out without any of the headers below (caught by
 # tests/test_http_hardening.py::test_security_headers_also_on_error_responses).
 @app.middleware("http")
+async def bind_caller_identity_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Bind the caller's delegation token for the whole request (VULN-77).
+
+    AI-03 bound it handler by handler, and the handlers that were missed simply
+    forwarded nothing: ticket-masala then answered as a bare ``Service`` and
+    refused with 403, so ``/tickets``, ``/customers/{email}/context`` and
+    ``/invoices/{ticket_id}`` were dead for the staff member they serve.
+
+    Binding at the edge removes the possibility of forgetting: a new route
+    inherits it, and nothing has to remember. The token is only *forwarded* —
+    this service cannot read it and does not decide anything with it.
+    """
+    set_delegation_token(request.headers.get(HEADER_NAME))
+    try:
+        return await call_next(request)
+    finally:
+        # The context is per request; leaving it bound would leak one caller's
+        # identity into the next request handled by the same task.
+        set_delegation_token(None)
+
+
+@app.middleware("http")
 async def add_request_id_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
@@ -526,8 +557,14 @@ async def health_check() -> dict[str, Any]:
 
 @app.get("/tickets/{ticket_id}")
 @api_error_handler("get_ticket", not_found_message="Ticket not found")
-async def api_get_ticket(ticket_id: str) -> dict[str, Any]:
-    """Get ticket details."""
+async def api_get_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
+    """Get ticket details.
+
+    The caller's delegation token is bound for the request so the outbound call
+    carries it. Without that the ticket API answers the agent as a bare
+    ``Service`` principal, which ticket-masala refuses with 403 — the endpoint
+    was unreachable by the staff member it was meant to serve (VULN-77).
+    """
     service = _get_service()
     ticket = await service.get_ticket(ticket_id)
     return {
@@ -547,6 +584,7 @@ async def api_get_ticket(ticket_id: str) -> dict[str, Any]:
 @app.get("/tickets")
 @api_error_handler("list_tickets")
 async def api_list_tickets(
+    request: Request,
     customer_email: EmailStr | None = None,
     status: str | None = Query(None, pattern="^(open|resolved|closed)$"),
     limit: int = Query(10, ge=1, le=100),
@@ -603,8 +641,13 @@ async def api_create_ticket(request: CreateTicketRequest) -> dict[str, Any]:
 
 @app.post("/tickets/{ticket_id}/resolve")
 @api_error_handler("resolve_ticket", not_found_message="Ticket not found")
-async def api_resolve_ticket(ticket_id: str, request: ResolveTicketRequest) -> dict[str, Any]:
+async def api_resolve_ticket(
+    ticket_id: str, request: ResolveTicketRequest, http_request: Request
+) -> dict[str, Any]:
     """Resolve a ticket."""
+    # Resolution writes, and the back end scopes writes to a staff identity.
+    # Forwarding the caller's token is what makes it that identity (VULN-77).
+    set_delegation_token(http_request.headers.get(HEADER_NAME))
     service = _get_service()
     result = await service.resolve_ticket(
         ticket_id=ticket_id,
@@ -693,7 +736,7 @@ async def api_send_email(request: SendEmailRequest) -> dict[str, Any]:
 
 @app.get("/customers/{email}/context")
 @api_error_handler("get_customer_context", validation_message="Invalid email format")
-async def api_get_customer_context(email: str) -> dict[str, Any]:
+async def api_get_customer_context(email: str, request: Request) -> dict[str, Any]:
     """Get full customer context."""
     service = _get_service()
     context = await service.get_customer_context(email)
