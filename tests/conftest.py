@@ -44,6 +44,7 @@ def mock_ticket_client():
     client = MagicMock()
     client.get_ticket = AsyncMock()
     client.list_tickets = AsyncMock(return_value=[])
+    client.health = AsyncMock(return_value=200)
     client.create_ticket = AsyncMock()
     client.resolve_ticket = AsyncMock()
     client.close = AsyncMock()

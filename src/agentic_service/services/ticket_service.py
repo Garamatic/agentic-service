@@ -36,6 +36,15 @@ class TicketService(BaseService):
             with contextlib.suppress(Exception):
                 await self._ticket.close()
 
+    async def health(self) -> int:
+        """Return the ticket API's liveness status code.
+
+        Deliberately outside `_call_port`: a probe is not a business operation, so
+        it must not log a failure every time it runs, and it must not be retried
+        into the circuit breaker.
+        """
+        return await self._ticket.health()
+
     # ------------------------------------------------------------------
     # Ticket operations
     # ------------------------------------------------------------------
@@ -49,6 +58,11 @@ class TicketService(BaseService):
             self._ticket.get_ticket(ticket_id),
         )
         return _ticket_from_dict(data)
+
+    async def get_notification_recipient(self, ticket_id: str) -> dict[str, Any]:
+        if not ticket_id or not ticket_id.strip():
+            raise ValidationError("Ticket ID is required")
+        return await self._ticket.get_notification_recipient(ticket_id)
 
     async def list_tickets(
         self,

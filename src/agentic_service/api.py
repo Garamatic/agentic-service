@@ -27,6 +27,7 @@ from pydantic import BaseModel, EmailStr, Field
 from .agent import GaramaticAgent
 from .approval import ApprovalRequiredError
 from .config import get_settings
+from .delegation import HEADER_NAME, set_delegation_token
 from .service import (
     GaramaticService,
     NotFoundError,
@@ -706,8 +707,10 @@ def _resolve_requested_model(requested_model: str, rid: str) -> str:
 
 
 @app.post("/agent/chat")
-async def api_agent_chat(request: ChatRequest) -> dict[str, Any]:
+async def api_agent_chat(request: ChatRequest, http_request: Request) -> dict[str, Any]:
     """Chat with the Garamatic AI agent."""
+    # Who this conversation is for, forwarded verbatim on every tool call (AI-03).
+    set_delegation_token(http_request.headers.get(HEADER_NAME))
     rid = generate_request_id()
     config = get_settings()
     selected_model = _resolve_requested_model(request.model, rid)
@@ -779,8 +782,11 @@ async def api_agent_chat(request: ChatRequest) -> dict[str, Any]:
 
 
 @app.post("/agent/chat/stream")
-async def api_agent_chat_stream(request: ChatRequest) -> StreamingResponse:
+async def api_agent_chat_stream(request: ChatRequest, http_request: Request) -> StreamingResponse:
     """Chat with the Garamatic AI agent — streaming with tool visibility."""
+    # Bound for the whole request task, so tool calls made while the response
+    # streams still carry the staff member's identity (AI-03).
+    set_delegation_token(http_request.headers.get(HEADER_NAME))
     rid = generate_request_id()
     config = get_settings()
     selected_model = _resolve_requested_model(request.model, rid)

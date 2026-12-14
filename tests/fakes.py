@@ -36,6 +36,18 @@ class FakeTicketClient:
             raise httpx.HTTPStatusError("Not found", request=AsyncMock(), response=resp)
         return self.tickets[ticket_id]
 
+    async def health(self) -> int:
+        return 200
+
+    async def get_notification_recipient(self, ticket_id: str) -> dict:
+        ticket = await self.get_ticket(ticket_id)
+        return {
+            "id": ticket.get("id", ticket_id),
+            "customerEmail": ticket.get("customerEmail", ticket.get("customer_email")),
+            "customerName": ticket.get("customerName", ticket.get("customer_name")),
+            "title": ticket.get("title", ""),
+        }
+
     async def list_tickets(
         self,
         customer_id: str | None = None,

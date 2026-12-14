@@ -35,19 +35,19 @@ RETRY_QUEUES = [
 
 
 class _TicketLookup:
-    """Narrow adapter: GaramaticService.get_ticket() → TicketSnapshot."""
+    """Narrow adapter: notification-only recipient lookup → TicketSnapshot."""
 
     def __init__(self, service: GaramaticService) -> None:
         self._service = service
 
     async def get_ticket(self, ticket_id: str) -> TicketSnapshot | None:
         try:
-            ticket = await self._service.get_ticket(ticket_id)
+            ticket = await self._service.get_notification_recipient(ticket_id)
             return TicketSnapshot(
-                id=ticket.id,
-                customer_email=ticket.customer_email,
-                customer_name=ticket.customer_name,
-                title=ticket.title,
+                id=str(ticket["id"]),
+                customer_email=ticket.get("customerEmail"),
+                customer_name=ticket.get("customerName"),
+                title=str(ticket.get("title") or ""),
             )
         except Exception as exc:
             logger.warning(

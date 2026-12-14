@@ -40,6 +40,9 @@ class FakeTicketClient:
             raise httpx.HTTPStatusError("Not found", request=AsyncMock(), response=resp)
         return self.tickets[ticket_id]
 
+    async def health(self):
+        return 200
+
     async def list_tickets(self, customer_id=None, status=None, limit=50, offset=0):
         return [
             t for t in self.tickets.values()

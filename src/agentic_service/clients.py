@@ -17,6 +17,8 @@ from tenacity import (
     wait_exponential,
 )
 
+from .delegation import HEADER_NAME, current_delegation_token
+
 logger = structlog.get_logger()
 
 
@@ -25,6 +27,19 @@ def _is_retryable_error(exception: BaseException) -> bool:
     if isinstance(exception, httpx.HTTPStatusError):
         return exception.response.status_code >= 500
     return isinstance(exception, (httpx.NetworkError, httpx.TimeoutException))
+
+
+async def _forward_delegation(request: httpx.Request) -> None:
+    """Attach the current request's delegation token to an outgoing call.
+
+    A request hook rather than a header on the shared client: the token belongs to
+    one chat request, while the client outlives it. Nothing is forwarded when no
+    staff member is behind the call, which is how the ticket API can tell a
+    user-initiated tool call from background work (AI-03).
+    """
+    token = current_delegation_token()
+    if token:
+        request.headers[HEADER_NAME] = token
 
 
 ticket_api_breaker = pybreaker.CircuitBreaker(
@@ -51,6 +66,7 @@ class TicketClient:
         base_url: str,
         api_key: str | None = None,
         timeout: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         """Initialize the ticket client.
 
@@ -58,16 +74,20 @@ class TicketClient:
             base_url: The base URL of the ticket-masala service
             api_key: Optional API key for authentication
             timeout: Request timeout in seconds (defaults to config.client_timeout)
+            transport: Optional httpx transport, used by tests
         """
         if timeout is None:
             from .config import get_settings
             timeout = get_settings().client_timeout
         if not base_url or not isinstance(base_url, str):
             raise ValueError("TicketClient requires a valid base_url string")
+        self._origin = base_url.rstrip('/')
         self.client = httpx.AsyncClient(
-            base_url=f"{base_url.rstrip('/')}/api/v1",
+            base_url=f"{self._origin}/api/v1",
             headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
             timeout=timeout,
+            transport=transport,
+            event_hooks={"request": [_forward_delegation]},
         )
 
     @ticket_api_breaker
@@ -87,6 +107,26 @@ class TicketClient:
             The ticket data as a dictionary
         """
         response = await self.client.get(f"/work-items/{ticket_id}")
+        response.raise_for_status()
+        return response.json()  # type: ignore[no-any-return]
+
+    async def health(self) -> int:
+        """Return the API's own liveness status.
+
+        Unauthenticated and outside the circuit breaker on purpose: a health probe
+        asks whether the dependency answers. Probing a business endpoint instead
+        asked "may this credential list every ticket", which the service principal
+        is refused by design (AI-03) — so every probe logged a failure, and a real
+        outage would have hidden among them.
+        """
+        response = await self.client.get(f"{self._origin}/health")
+        response.raise_for_status()
+        return response.status_code
+
+    @ticket_api_breaker
+    async def get_notification_recipient(self, ticket_id: str) -> dict[str, Any]:
+        """Fetch only the fields required to address a ticket notification."""
+        response = await self.client.get(f"/work-items/{ticket_id}/notification-recipient")
         response.raise_for_status()
         return response.json()  # type: ignore[no-any-return]
 

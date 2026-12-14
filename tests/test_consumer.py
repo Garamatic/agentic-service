@@ -28,6 +28,15 @@ class FakeTicketClient:
     async def get_ticket(self, ticket_id: str):
         return self.tickets.get(ticket_id, {})
 
+    async def get_notification_recipient(self, ticket_id: str):
+        ticket = await self.get_ticket(ticket_id)
+        return {
+            "id": ticket.get("id", ticket_id),
+            "customerEmail": ticket.get("customerEmail", ticket.get("customer_email")),
+            "customerName": ticket.get("customerName", ticket.get("customer_name")),
+            "title": ticket.get("title", ""),
+        }
+
     async def list_tickets(self, customer_id=None, status=None, limit=50, offset=0):
         return [
             t

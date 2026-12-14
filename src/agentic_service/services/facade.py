@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any, Literal
 
+import httpx
 import structlog
 
 from ..approval import ApprovalRequiredError, ApprovalStore
@@ -81,6 +82,9 @@ class GaramaticService:
 
     async def get_ticket(self, ticket_id: str) -> Ticket:
         return await self._ticket.get_ticket(ticket_id)
+
+    async def get_notification_recipient(self, ticket_id: str) -> dict[str, Any]:
+        return await self._ticket.get_notification_recipient(ticket_id)
 
     async def list_tickets(
         self,
@@ -329,8 +333,18 @@ class GaramaticService:
         services: dict[str, str] = {}
 
         try:
-            await self._ticket.list_tickets(limit=1)
+            # The dependency's own liveness route, not a business call. Asking
+            # "may this credential list every ticket" makes a healthy deployment
+            # look broken: the service principal is refused that list by design
+            # (AI-03), so a probe built on it fails every 5 seconds and buries a
+            # real outage in its own noise.
+            await self._ticket.health()
             services["ticket_api"] = "connected"
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            services["ticket_api"] = f"error: HTTP {status_code}"
+        except httpx.TransportError:
+            services["ticket_api"] = "error: unreachable"
         except Exception as e:
             services["ticket_api"] = f"error: {str(e)[:50]}"
 

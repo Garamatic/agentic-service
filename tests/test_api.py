@@ -53,7 +53,7 @@ class TestHealthEndpoint:
     async def test_returns_degraded_when_ticket_api_down(self, api_client, mock_ticket_client):
         """Should return degraded status when ticket API is down."""
         from httpx import ConnectError
-        mock_ticket_client.list_tickets.side_effect = ConnectError("Connection refused")
+        mock_ticket_client.health.side_effect = ConnectError("Connection refused")
 
         response = await api_client.get("/health")
 
